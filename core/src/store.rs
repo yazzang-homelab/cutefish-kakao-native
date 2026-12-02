@@ -307,8 +307,16 @@ impl Store {
                     nickname = excluded.nickname,
                     profile_image_url = CASE WHEN excluded.profile_image_url != '' THEN excluded.profile_image_url ELSE room_members.profile_image_url END",
             )?;
+            let mut backfill = tx.prepare(
+                "UPDATE messages SET author_name = ?1
+                 WHERE chat_id = ?2 AND author_id = ?3
+                   AND (author_name = '' OR author_name = CAST(author_id AS TEXT))",
+            )?;
             for m in members {
                 stmt.execute(params![chat_id, m.user_id, m.nickname, m.profile_image_url])?;
+                if !m.nickname.is_empty() {
+                    backfill.execute(params![m.nickname, chat_id, m.user_id])?;
+                }
             }
         }
         tx.commit()?;
@@ -762,6 +770,35 @@ mod tests {
         let after = reopened.get_recent_messages(500, 20).unwrap();
         assert!(is_deleted_type(after[0].msg_type));
         assert_eq!(after[0].text, "삭제된 메시지입니다.");
+
+        // Numeric author_name backfill on upsert_room_members
+        reopened
+            .upsert_messages(&[ChatMessage {
+                chat_id: 501,
+                log_id: 201,
+                author_id: 154554282,
+                author_name: "154554282".into(),
+                msg_type: 1,
+                text: "안녕".into(),
+                attachment: String::new(),
+                local_media_path: String::new(),
+                send_at: 200,
+                unread_count: 0,
+                is_mine: false,
+            }])
+            .unwrap();
+        reopened
+            .upsert_room_members(
+                501,
+                &[MemberInfo {
+                    user_id: 154554282,
+                    nickname: "팀원A".into(),
+                    profile_image_url: String::new(),
+                }],
+            )
+            .unwrap();
+        let backfilled = reopened.get_recent_messages(501, 20).unwrap();
+        assert_eq!(backfilled[0].author_name, "팀원A");
 
         let _ = std::fs::remove_file(&tmp);
     }

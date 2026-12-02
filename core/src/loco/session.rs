@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use bson::{doc, Binary, Bson, Document};
@@ -12,9 +12,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
+use tokio::time::{timeout_at, Instant};
 
 use crate::config::{SessionData, AGENT, APP_VERSION, LANGUAGE, MCCMNC, NETWORK_TYPE, PROTOCOL_VERSION};
-use crate::loco::packet::{bson_i32, bson_i64, LocoPacket, MAX_FRAME_SIZE};
+use crate::loco::packet::{bson_i32, bson_i64, bson_str, LocoPacket, HEADER_SIZE, MAX_FRAME_SIZE};
 use crate::loco::transport::{
     loco_tls_server_name, oneshot_tls, read_loco_packet, tls_connect, write_loco_packet,
 };
@@ -473,8 +474,20 @@ impl LocoSession {
             .ok_or_else(|| anyhow!("CREATE response missing chatId"))
     }
 
-    /// Uploads a local file/image via SHIP + V2SL POST and delivers it to `chat_id`.
-    pub async fn upload_media(&self, chat_id: i64, user_id: i64, path: &Path) -> Result<()> {
+    /// Uploads a local file/image via SHIP + V2SL POST and waits for COMPLETE.
+    pub async fn upload_media(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        path: &Path,
+    ) -> Result<Option<Document>> {
+        let meta = tokio::fs::metadata(path)
+            .await
+            .with_context(|| format!("failed reading metadata {}", path.display()))?;
+        if meta.is_dir() {
+            return Err(anyhow!("폴더는 전송할 수 없습니다"));
+        }
+
         let data = tokio::fs::read(path)
             .await
             .with_context(|| format!("failed reading file {}", path.display()))?;
@@ -482,60 +495,54 @@ impl LocoSession {
             return Err(anyhow!("빈 파일은 전송할 수 없습니다"));
         }
 
-        let ext = path
+        let raw_ext = path
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_lowercase();
-        let (msg_type, detected_ext) = detect_media_type(&data, &ext);
+        let (msg_type, detected_ext) = detect_media_type(&data, &raw_ext);
         let (width, height) = image_dimensions(&data).unwrap_or((0, 0));
 
         let mut sha1_hasher = Sha1::new();
         sha1_hasher.update(&data);
-        let checksum = hex::encode(sha1_hasher.finalize());
+        let checksum = hex::encode(sha1_hasher.finalize()).to_uppercase();
 
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("file");
-        let ship_extra = serde_json::json!({ "name": file_name }).to_string();
 
-        let ship_resp = self
-            .request(
-                "SHIP",
-                doc! {
-                    "c": chat_id,
-                    "s": data.len() as i64,
-                    "t": msg_type,
-                    "cs": checksum,
-                    "e": &detected_ext,
-                    "ex": &ship_extra,
-                },
-            )
-            .await?;
+        let mut ship_body = doc! {
+            "c": chat_id,
+            "s": data.len() as i64,
+            "t": msg_type,
+            "cs": checksum,
+        };
+        if msg_type != 18 || !raw_ext.is_empty() {
+            ship_body.insert("e", &detected_ext);
+        }
+
+        let ship_resp = self.request("SHIP", ship_body).await?;
         if ship_resp.status() != 0 {
             return Err(anyhow!("SHIP failed status={}", ship_resp.status()));
         }
 
-        let key = ship_resp
-            .body
-            .get_str("k")
-            .context("SHIP response missing media key")?
-            .to_string();
-        let vhost = ship_resp
-            .body
-            .get_str("vh")
-            .or_else(|_| ship_resp.body.get_str("vh6"))
-            .context("SHIP response missing vhost")?
-            .to_string();
+        let key = bson_str(&ship_resp.body, &["k"]);
+        if key.is_empty() {
+            return Err(anyhow!("SHIP response missing media key"));
+        }
+        let vhost = bson_str(&ship_resp.body, &["vh", "vh6", "v", "v6"]);
+        if vhost.is_empty() {
+            return Err(anyhow!("SHIP response missing vhost"));
+        }
         let port = bson_i32(&ship_resp.body, &["p"])
             .ok_or_else(|| anyhow!("SHIP response missing port"))? as u16;
 
         upload_v2sl_post(
-            &vhost,
+            vhost,
             port,
             user_id,
-            &key,
+            key,
             chat_id,
             &data,
             msg_type,
@@ -552,6 +559,62 @@ impl LocoSession {
     }
 }
 
+#[derive(Default)]
+struct V2slPacketReader {
+    buf: Vec<u8>,
+}
+
+impl V2slPacketReader {
+    fn push_bytes(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    fn try_pop_packet(&mut self) -> Result<Option<LocoPacket>> {
+        if self.buf.len() < HEADER_SIZE {
+            return Ok(None);
+        }
+        let (_, _, _, _, body_len) = LocoPacket::decode_header(&self.buf[..HEADER_SIZE])?;
+        let body_len = body_len as usize;
+        if body_len > MAX_FRAME_SIZE {
+            return Err(anyhow!("V2SL LOCO body too large: {body_len}"));
+        }
+        let total = HEADER_SIZE + body_len;
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+        let pkt = LocoPacket::decode_with_body(&self.buf[..HEADER_SIZE], &self.buf[HEADER_SIZE..total])?;
+        self.buf.drain(..total);
+        Ok(Some(pkt))
+    }
+
+    async fn read_packet(
+        &mut self,
+        tcp: &mut TcpStream,
+        v2sl: &V2slCipher,
+        deadline: Instant,
+    ) -> Result<LocoPacket> {
+        loop {
+            if let Some(pkt) = self.try_pop_packet()? {
+                return Ok(pkt);
+            }
+            let mut size_buf = [0u8; 4];
+            timeout_at(deadline, tcp.read_exact(&mut size_buf))
+                .await
+                .context("V2SL read header timeout")??;
+            let frame_len = u32::from_le_bytes(size_buf) as usize;
+            if frame_len > MAX_FRAME_SIZE {
+                return Err(anyhow!("V2SL frame too large: {frame_len}"));
+            }
+            let mut frame = vec![0u8; frame_len];
+            timeout_at(deadline, tcp.read_exact(&mut frame))
+                .await
+                .context("V2SL read frame timeout")??;
+            let plain = v2sl.decrypt_payload(&frame)?;
+            self.push_bytes(&plain);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_v2sl_post(
     vhost: &str,
@@ -564,7 +627,7 @@ async fn upload_v2sl_post(
     width: i32,
     height: i32,
     file_name: &str,
-) -> Result<()> {
+) -> Result<Option<Document>> {
     let mut tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((vhost, port)))
         .await
         .context("upload TCP connect timeout")?
@@ -575,74 +638,112 @@ async fn upload_v2sl_post(
     tcp.write_all(&handshake).await?;
     tcp.flush().await?;
 
-    let mid = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-    let ex = if msg_type == 2 || msg_type == 14 {
-        r#"{"cmt":""}"#.to_string()
-    } else {
-        serde_json::json!({ "name": file_name }).to_string()
+    let mut post_body = doc! {
+        "k": key,
+        "s": data.len() as i64,
+        "t": msg_type,
+        "u": user_id,
+        "os": AGENT,
+        "av": APP_VERSION,
+        "nt": NETWORK_TYPE,
+        "mm": MCCMNC,
+        "f": file_name,
+        "c": chat_id,
+        "mid": 1_i64,
+        "ns": true,
     };
+    if msg_type == 2 && width > 0 && height > 0 {
+        post_body.insert("w", width);
+        post_body.insert("h", height);
+    }
 
-    let post_pkt = LocoPacket::new(
-        1,
-        "POST",
-        doc! {
-            "u": user_id,
-            "k": key,
-            "t": msg_type,
-            "s": data.len() as i64,
-            "c": chat_id,
-            "mid": mid,
-            "w": width,
-            "h": height,
-            "mm": MCCMNC,
-            "nt": NETWORK_TYPE,
-            "os": AGENT,
-            "av": APP_VERSION,
-            "ex": ex,
-            "ns": false,
-            "dt": 4_i32,
-            "scp": 1_i32,
-        },
-    );
+    let post_pkt = LocoPacket::new(1, "POST", post_body);
     let post_enc = v2sl.encrypt_frame(&post_pkt.encode()?)?;
     tcp.write_all(&post_enc).await?;
     tcp.flush().await?;
 
-    let post_resp = read_v2sl_loco_packet(&mut tcp, &v2sl).await?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut reader = V2slPacketReader::default();
+
+    let post_resp = reader.read_packet(&mut tcp, &v2sl, deadline).await?;
     if post_resp.status() != 0 {
         return Err(anyhow!("POST rejected status={}", post_resp.status()));
     }
 
-    // Stream file payload in 64KB encrypted V2SL frames
-    for chunk in data.chunks(64 * 1024) {
-        let enc_chunk = v2sl.encrypt_frame(chunk)?;
-        tcp.write_all(&enc_chunk).await?;
-    }
-    tcp.flush().await?;
+    let offset = bson_i64(&post_resp.body, &["o"])
+        .unwrap_or(0)
+        .clamp(0, data.len() as i64) as usize;
 
-    let finish_resp = read_v2sl_loco_packet(&mut tcp, &v2sl).await?;
-    if finish_resp.status() != 0 {
-        return Err(anyhow!("upload completion failed status={}", finish_resp.status()));
+    // Stream remaining file payload in 64KB encrypted V2SL frames
+    if offset < data.len() {
+        for chunk in data[offset..].chunks(64 * 1024) {
+            let enc_chunk = v2sl.encrypt_frame(chunk)?;
+            tcp.write_all(&enc_chunk).await?;
+        }
+        tcp.flush().await?;
     }
+
+    let complete_pkt = loop {
+        let pkt = reader.read_packet(&mut tcp, &v2sl, deadline).await?;
+        if pkt.method == "COMPLETE" {
+            break pkt;
+        }
+    };
+    if complete_pkt.status() != 0 {
+        return Err(anyhow!(
+            "upload completion failed status={}",
+            complete_pkt.status()
+        ));
+    }
+    let chat_log = complete_pkt.body.get_document("chatLog").ok().cloned();
     let _ = tcp.shutdown().await;
-    Ok(())
+    Ok(chat_log)
 }
 
-async fn read_v2sl_loco_packet(tcp: &mut TcpStream, v2sl: &V2slCipher) -> Result<LocoPacket> {
-    let mut size_buf = [0u8; 4];
-    tcp.read_exact(&mut size_buf).await?;
-    let frame_len = u32::from_le_bytes(size_buf) as usize;
-    if frame_len > MAX_FRAME_SIZE {
-        return Err(anyhow!("V2SL frame too large: {frame_len}"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2sl_reader_handles_coalesced_and_split_packets() {
+        let post = LocoPacket::new(
+            1,
+            "POST",
+            doc! { "status": 0_i32, "o": 0_i64 },
+        )
+        .encode()
+        .unwrap();
+        let complete = LocoPacket::new(
+            2,
+            "COMPLETE",
+            doc! { "status": 0_i32, "chatLog": { "logId": 99_i64 } },
+        )
+        .encode()
+        .unwrap();
+
+        let mut reader = V2slPacketReader::default();
+        let mut combined = post.clone();
+        combined.extend_from_slice(&complete);
+        reader.push_bytes(&combined);
+
+        let first = reader.try_pop_packet().unwrap().expect("expected POST");
+        assert_eq!(first.method, "POST");
+        assert_eq!(first.status(), 0);
+
+        let second = reader.try_pop_packet().unwrap().expect("expected COMPLETE");
+        assert_eq!(second.method, "COMPLETE");
+        assert_eq!(
+            bson_i64(second.body.get_document("chatLog").unwrap(), &["logId"]),
+            Some(99)
+        );
+        assert!(reader.try_pop_packet().unwrap().is_none());
+
+        // Split packet across two chunks
+        reader.push_bytes(&complete[..15]);
+        assert!(reader.try_pop_packet().unwrap().is_none());
+        reader.push_bytes(&complete[15..]);
+        let resplit = reader.try_pop_packet().unwrap().expect("expected reassembled COMPLETE");
+        assert_eq!(resplit.method, "COMPLETE");
+        assert!(reader.try_pop_packet().unwrap().is_none());
     }
-    let mut frame = vec![0u8; frame_len];
-    tcp.read_exact(&mut frame).await?;
-    let plain = v2sl.decrypt_payload(&frame)?;
-    if plain.len() < 22 {
-        return Err(anyhow!("V2SL decrypted LOCO packet too short"));
-    }
-    LocoPacket::decode_with_body(&plain[..22], &plain[22..])
 }

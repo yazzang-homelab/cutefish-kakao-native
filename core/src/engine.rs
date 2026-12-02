@@ -632,6 +632,13 @@ async fn handle_live_command(state: &mut LiveState, cmd: CoreCommand) {
                 return;
             };
             let my_id = state.session_data.as_ref().map(|s| s.user_id).unwrap_or(0);
+            let my_nick = state
+                .session_data
+                .as_ref()
+                .map(|s| s.nickname.clone())
+                .unwrap_or_else(|| "나".into());
+            let store = Arc::clone(&state.store);
+            let config_dir = state.config_dir.clone();
             let queue = Arc::clone(&state.queue);
             tokio::spawn(async move {
                 queue.push(json!({
@@ -639,12 +646,60 @@ async fn handle_live_command(state: &mut LiveState, cmd: CoreCommand) {
                     "level": "info",
                     "message": "파일 업로드 중...",
                 }));
-                if let Err(e) = loco.upload_media(chat_id, my_id, Path::new(&path)).await {
-                    queue.push(json!({
-                        "event": "toast",
-                        "level": "error",
-                        "message": format!("파일 전송 실패: {e}"),
-                    }));
+                match loco.upload_media(chat_id, my_id, Path::new(&path)).await {
+                    Ok(maybe_log_doc) => {
+                        if let Some(log_doc) = maybe_log_doc {
+                            let member_count = store
+                                .get_room(chat_id)
+                                .ok()
+                                .flatten()
+                                .map(|r| r.member_count)
+                                .unwrap_or(2);
+                            let unread = (member_count - 1).max(0);
+                            if let Some(ResolvedLog::Message(mut msg)) =
+                                resolve_chatlog_doc(&log_doc, chat_id, my_id, my_nick, unread, &config_dir)
+                            {
+                                if base_msg_type(msg.msg_type) == 2 && Path::new(&path).is_file() {
+                                    msg.local_media_path = path.clone();
+                                }
+                                let _ = store.upsert_messages(std::slice::from_ref(&msg));
+                                if let Ok(Some(mut room)) = store.get_room(chat_id) {
+                                    room.last_message = format_message_preview(
+                                        msg.msg_type,
+                                        &msg.text,
+                                        &msg.attachment,
+                                    );
+                                    room.last_log_id = room.last_log_id.max(msg.log_id);
+                                    room.last_seen_log_id = room.last_seen_log_id.max(msg.log_id);
+                                    room.last_send_at = room.last_send_at.max(msg.send_at);
+                                    room.unread_count = 0;
+                                    let _ = store.upsert_rooms(std::slice::from_ref(&room));
+                                    queue.push(json!({
+                                        "event": "new_message",
+                                        "chat_id": chat_id,
+                                        "message": msg,
+                                        "room_preview": room,
+                                        "total_unread": store.total_unread(),
+                                    }));
+                                }
+                            }
+                        }
+                        queue.push(json!({
+                            "event": "toast",
+                            "level": "info",
+                            "message": "파일 전송 완료",
+                        }));
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[cutefish-kakao] upload_media failed (chat_id={chat_id}, path={path}): {e:#}"
+                        );
+                        queue.push(json!({
+                            "event": "toast",
+                            "level": "error",
+                            "message": format!("파일 전송 실패: {e}"),
+                        }));
+                    }
                 }
             });
         }
