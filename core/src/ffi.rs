@@ -1,8 +1,36 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
+use crate::auth::build_http_client;
 use crate::engine::EngineHandle;
+use crate::loco::transport::ensure_rustls_provider;
+use crate::media::download_public_media_cached;
+
+static MEDIA_RT: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+static MEDIA_HTTP: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+
+fn media_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    MEDIA_RT
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+fn media_client() -> Option<&'static reqwest::Client> {
+    MEDIA_HTTP
+        .get_or_init(|| {
+            ensure_rustls_provider();
+            build_http_client().ok()
+        })
+        .as_ref()
+}
 
 pub struct KakaoCore {
     engine: Option<EngineHandle>,
@@ -98,6 +126,59 @@ pub extern "C" fn kakao_core_free_string(ptr: *mut c_char) {
     }
     unsafe {
         drop(CString::from_raw(ptr));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kakao_core_download_public_media(
+    url: *const c_char,
+    cache_dir: *const c_char,
+    ext: *const c_char,
+    out_http_status: *mut c_int,
+) -> *mut c_char {
+    if !out_http_status.is_null() {
+        unsafe { *out_http_status = 0 };
+    }
+    if url.is_null() || cache_dir.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(url_str) = unsafe { CStr::from_ptr(url) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(dir_str) = unsafe { CStr::from_ptr(cache_dir) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    let ext_str = if ext.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(ext) }.to_str().unwrap_or("")
+    };
+
+    let (Some(rt), Some(client)) = (media_runtime(), media_client()) else {
+        return std::ptr::null_mut();
+    };
+
+    match rt.block_on(download_public_media_cached(
+        client,
+        std::path::Path::new(dir_str),
+        url_str,
+        ext_str,
+    )) {
+        Ok(path) => {
+            if !out_http_status.is_null() {
+                unsafe { *out_http_status = 200 };
+            }
+            match CString::new(path.to_string_lossy().as_ref()) {
+                Ok(cs) => cs.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            }
+        }
+        Err((status, _err)) => {
+            if !out_http_status.is_null() {
+                unsafe { *out_http_status = status as c_int };
+            }
+            std::ptr::null_mut()
+        }
     }
 }
 

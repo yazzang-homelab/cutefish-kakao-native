@@ -14,13 +14,15 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout_at, Instant};
 
-use crate::config::{SessionData, AGENT, APP_VERSION, LANGUAGE, MCCMNC, NETWORK_TYPE, PROTOCOL_VERSION};
+use crate::config::{
+    SessionData, AGENT, LANGUAGE, LOCO_APP_VERSION, MCCMNC, NETWORK_TYPE, PROTOCOL_VERSION,
+};
 use crate::loco::packet::{bson_i32, bson_i64, bson_str, LocoPacket, HEADER_SIZE, MAX_FRAME_SIZE};
 use crate::loco::transport::{
     loco_tls_server_name, oneshot_tls, read_loco_packet, tls_connect, write_loco_packet,
 };
 use crate::loco::v2sl::V2slCipher;
-use crate::media::{detect_media_type, image_dimensions};
+use crate::media::{detect_media_type, image_dimensions, upload_media_http};
 
 pub const BOOKING_HOST: &str = "booking-loco.kakao.com";
 pub const BOOKING_PORT: u16 = 443;
@@ -103,9 +105,10 @@ pub async fn checkin(user_id: i64, hosts: &[String], ports: &[u16]) -> Result<Ch
         "userId": user_id,
         "os": AGENT,
         "ntype": NETWORK_TYPE,
-        "appVer": APP_VERSION,
+        "appVer": LOCO_APP_VERSION,
         "lang": LANGUAGE,
         "MCCMNC": MCCMNC,
+        "useSub": true,
     };
     let pkt = LocoPacket::new(1001, "CHECKIN", req_body);
 
@@ -299,10 +302,11 @@ impl LocoSession {
         };
 
         let body = doc! {
-            "appVer": APP_VERSION,
+            "appVer": LOCO_APP_VERSION,
             "prtVer": PROTOCOL_VERSION,
             "os": AGENT,
             "lang": LANGUAGE,
+            "dtype": 2_i32,
             "duuid": &session.device_uuid,
             "ntype": NETWORK_TYPE,
             "MCCMNC": MCCMNC,
@@ -315,7 +319,8 @@ impl LocoSession {
                 subtype: bson::spec::BinarySubtype::Generic,
                 bytes: rp,
             },
-            "bg": true,
+            "isSw": false,
+            "bg": false,
             "oauthToken": &session.access_token,
         };
         let resp = self.request("LOGINLIST", body).await?;
@@ -390,10 +395,33 @@ impl LocoSession {
 
     pub async fn chat_on_room(&self, chat_id: i64) -> Result<Document> {
         let resp = self
-            .request("CHATONROOM", doc! { "chatId": chat_id })
+            .request(
+                "CHATONROOM",
+                doc! {
+                    "chatId": chat_id,
+                    "token": 0_i64,
+                    "opt": 0_i64,
+                },
+            )
             .await?;
         if resp.status() != 0 {
             return Err(anyhow!("CHATONROOM failed status={}", resp.status()));
+        }
+        Ok(resp.body)
+    }
+
+    pub async fn mchat_logs(&self, chat_id: i64, since_log_id: i64) -> Result<Document> {
+        let resp = self
+            .request(
+                "MCHATLOGS",
+                doc! {
+                    "chatIds": [Bson::Int64(chat_id)],
+                    "sinces": [Bson::Int64(since_log_id)],
+                },
+            )
+            .await?;
+        if resp.status() != 0 {
+            return Err(anyhow!("MCHATLOGS failed status={}", resp.status()));
         }
         Ok(resp.body)
     }
@@ -444,6 +472,22 @@ impl LocoSession {
         Ok(resp.body)
     }
 
+    pub async fn delete_message(&self, chat_id: i64, log_id: i64) -> Result<()> {
+        let resp = self
+            .request(
+                "DELETEMSG",
+                doc! {
+                    "chatId": chat_id,
+                    "logId": log_id,
+                },
+            )
+            .await?;
+        if resp.status() != 0 {
+            return Err(anyhow!("DELETEMSG failed status={}", resp.status()));
+        }
+        Ok(())
+    }
+
     pub async fn noti_read(&self, chat_id: i64, watermark: i64) -> Result<()> {
         let resp = self
             .request(
@@ -461,10 +505,17 @@ impl LocoSession {
     }
 
     pub async fn create_chat(&self, member_ids: &[i64]) -> Result<i64> {
+        self.create_chat_with_name(member_ids, "").await
+    }
+
+    pub async fn create_chat_with_name(&self, member_ids: &[i64], name: &str) -> Result<i64> {
         let ids: Vec<Bson> = member_ids.iter().map(|&id| Bson::Int64(id)).collect();
-        let resp = self
-            .request("CREATE", doc! { "memberIds": ids })
-            .await?;
+        let mut body = doc! { "memberIds": ids };
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            body.insert("nickName", trimmed);
+        }
+        let resp = self.request("CREATE", body).await?;
         let status = resp.status();
         // Kakao CREATE returns 0 (new) or -1001 / existing chatId depending on server
         if status != 0 && bson_i64(&resp.body, &["chatId"]).is_none() {
@@ -474,11 +525,84 @@ impl LocoSession {
             .ok_or_else(|| anyhow!("CREATE response missing chatId"))
     }
 
-    /// Uploads a local file/image via SHIP + V2SL POST and waits for COMPLETE.
-    pub async fn upload_media(
+    pub async fn add_members(&self, chat_id: i64, member_ids: &[i64]) -> Result<()> {
+        let ids: Vec<Bson> = member_ids.iter().map(|&id| Bson::Int64(id)).collect();
+        let resp = self
+            .request(
+                "ADDMEM",
+                doc! {
+                    "chatId": chat_id,
+                    "memberIds": ids,
+                },
+            )
+            .await?;
+        if resp.status() != 0 {
+            return Err(anyhow!("ADDMEM failed status={}", resp.status()));
+        }
+        Ok(())
+    }
+
+    pub async fn set_meta(&self, chat_id: i64, meta_type: i32, content: &str) -> Result<Document> {
+        let resp = self
+            .request(
+                "SETMETA",
+                doc! {
+                    "chatId": chat_id,
+                    "type": meta_type,
+                    "content": content,
+                },
+            )
+            .await?;
+        if resp.status() != 0 {
+            return Err(anyhow!("SETMETA failed status={}", resp.status()));
+        }
+        Ok(resp.body)
+    }
+
+    pub async fn leave_room(&self, chat_id: i64, block: bool) -> Result<i64> {
+        let resp = self
+            .request(
+                "LEAVE",
+                doc! {
+                    "chatId": chat_id,
+                    "block": block,
+                },
+            )
+            .await?;
+        if resp.status() != 0 {
+            return Err(anyhow!("LEAVE failed status={}", resp.status()));
+        }
+        Ok(bson_i64(&resp.body, &["lastTokenId"]).unwrap_or(0))
+    }
+
+    pub async fn ship_media_raw(
         &self,
         chat_id: i64,
-        user_id: i64,
+        size: i64,
+        msg_type: i32,
+        checksum_upper: &str,
+        ext: Option<&str>,
+    ) -> Result<LocoPacket> {
+        let mut ship_body = doc! {
+            "c": chat_id,
+            "s": size,
+            "t": msg_type,
+            "cs": checksum_upper,
+        };
+        if let Some(e) = ext {
+            if !e.is_empty() {
+                ship_body.insert("e", e);
+            }
+        }
+        self.request("SHIP", ship_body).await
+    }
+
+    /// Uploads a local file/image via SHIP + V2SL POST (or HTTP upload on `rd=true` + WRITE).
+    pub async fn upload_media(
+        &self,
+        http: &reqwest::Client,
+        session: &SessionData,
+        chat_id: i64,
         path: &Path,
     ) -> Result<Option<Document>> {
         let meta = tokio::fs::metadata(path)
@@ -491,66 +615,199 @@ impl LocoSession {
         let data = tokio::fs::read(path)
             .await
             .with_context(|| format!("failed reading file {}", path.display()))?;
-        if data.is_empty() {
-            return Err(anyhow!("빈 파일은 전송할 수 없습니다"));
-        }
-
-        let raw_ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let (msg_type, detected_ext) = detect_media_type(&data, &raw_ext);
-        let (width, height) = image_dimensions(&data).unwrap_or((0, 0));
-
-        let mut sha1_hasher = Sha1::new();
-        sha1_hasher.update(&data);
-        let checksum = hex::encode(sha1_hasher.finalize()).to_uppercase();
-
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("file");
+        self.upload_media_bytes(http, session, chat_id, file_name, &data)
+            .await
+    }
 
-        let mut ship_body = doc! {
-            "c": chat_id,
-            "s": data.len() as i64,
-            "t": msg_type,
-            "cs": checksum,
-        };
-        if msg_type != 18 || !raw_ext.is_empty() {
-            ship_body.insert("e", &detected_ext);
+    /// Uploads raw bytes via SHIP + V2SL POST (or HTTP upload on `rd=true` + WRITE).
+    pub async fn upload_media_bytes(
+        &self,
+        http: &reqwest::Client,
+        session: &SessionData,
+        chat_id: i64,
+        file_name: &str,
+        data: &[u8],
+    ) -> Result<Option<Document>> {
+        if data.is_empty() {
+            return Err(anyhow!("빈 파일은 전송할 수 없습니다"));
         }
 
-        let ship_resp = self.request("SHIP", ship_body).await?;
+        let clean_name = Path::new(file_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("file");
+
+        let raw_ext = Path::new(clean_name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let (msg_type, detected_ext) = detect_media_type(data, &raw_ext);
+        let (width, height) = image_dimensions(data).unwrap_or((0, 0));
+
+        let mut sha1_hasher = Sha1::new();
+        sha1_hasher.update(data);
+        let checksum = hex::encode(sha1_hasher.finalize()).to_uppercase();
+
+        let ship_ext = if msg_type != 18 || !raw_ext.is_empty() {
+            Some(detected_ext.as_str())
+        } else {
+            None
+        };
+        let ship_resp = self
+            .ship_media_raw(chat_id, data.len() as i64, msg_type, &checksum, ship_ext)
+            .await?;
+
+        let keys: Vec<&str> = ship_resp.body.keys().map(|k| k.as_str()).collect();
         if ship_resp.status() != 0 {
-            return Err(anyhow!("SHIP failed status={}", ship_resp.status()));
+            let msg = format!(
+                "SHIP failed status={} hdr_status={} body_keys={:?} body={}",
+                ship_resp.status(),
+                ship_resp.status_code,
+                keys,
+                ship_resp.body
+            );
+            eprintln!("[cutefish-kakao] {msg}");
+            return Err(anyhow!("SHIP failed status={} (keys={keys:?})", ship_resp.status()));
         }
 
         let key = bson_str(&ship_resp.body, &["k"]);
-        if key.is_empty() {
-            return Err(anyhow!("SHIP response missing media key"));
-        }
-        let vhost = bson_str(&ship_resp.body, &["vh", "vh6", "v", "v6"]);
-        if vhost.is_empty() {
-            return Err(anyhow!("SHIP response missing vhost"));
-        }
-        let port = bson_i32(&ship_resp.body, &["p"])
-            .ok_or_else(|| anyhow!("SHIP response missing port"))? as u16;
+        let mut vhost = bson_str(&ship_resp.body, &["vh", "vh6", "v", "v6"]).to_string();
+        let mut port = bson_i32(&ship_resp.body, &["p"])
+            .filter(|&p| p > 0 && p <= 65535)
+            .unwrap_or(0) as u16;
+        let is_redirect = ship_resp.body.get_bool("rd").unwrap_or(false);
 
-        upload_v2sl_post(
-            vhost,
-            port,
-            user_id,
-            key,
-            chat_id,
-            &data,
-            msg_type,
-            width,
-            height,
-            file_name,
-        )
-        .await
+        if !key.is_empty() && (vhost.is_empty() || port == 0) {
+            if let Ok(trailer_resp) = self
+                .request("GETTRAILER", doc! { "k": key, "t": msg_type })
+                .await
+            {
+                if trailer_resp.status() == 0 {
+                    if vhost.is_empty() {
+                        vhost = bson_str(&trailer_resp.body, &["vh", "vh6", "host", "v", "v6"])
+                            .to_string();
+                    }
+                    if port == 0 {
+                        port = bson_i32(&trailer_resp.body, &["p", "port"])
+                            .filter(|&p| p > 0 && p <= 65535)
+                            .unwrap_or(0) as u16;
+                    }
+                }
+            }
+        }
+
+        if !key.is_empty() && !vhost.is_empty() && port > 0 {
+            return upload_v2sl_post(
+                &vhost,
+                port,
+                session.user_id,
+                key,
+                chat_id,
+                data,
+                msg_type,
+                width,
+                height,
+                clean_name,
+            )
+            .await;
+        }
+
+        if is_redirect || key.is_empty() {
+            eprintln!(
+                "[cutefish-kakao] SHIP fallback chat_id={chat_id} type={msg_type} size={} rd={is_redirect} has_k={} keys={keys:?}",
+                data.len(),
+                !key.is_empty(),
+            );
+            let up = upload_media_http(http, session, msg_type, clean_name, &detected_ext, data).await?;
+            let (write_msg, extra_val) = match msg_type {
+                2 => {
+                    let mut obj = serde_json::json!({
+                        "url": up.url,
+                        "k": up.key,
+                        "cs": checksum,
+                        "s": data.len(),
+                        "mt": up.mime,
+                    });
+                    if width > 0 && height > 0 {
+                        if let Some(m) = obj.as_object_mut() {
+                            m.insert("w".into(), serde_json::json!(width));
+                            m.insert("h".into(), serde_json::json!(height));
+                        }
+                    }
+                    ("사진", obj)
+                }
+                18 => (
+                    clean_name,
+                    serde_json::json!({
+                        "url": up.url,
+                        "k": up.key,
+                        "cs": checksum,
+                        "name": clean_name,
+                        "size": data.len(),
+                        "s": data.len(),
+                        "mime": up.mime,
+                    }),
+                ),
+                _ => {
+                    let fallback_msg = match msg_type {
+                        3 => "동영상",
+                        5 => "음성메시지",
+                        _ => clean_name,
+                    };
+                    (
+                        fallback_msg,
+                        serde_json::json!({
+                            "url": up.url,
+                            "k": up.key,
+                            "cs": checksum,
+                            "s": data.len(),
+                            "mt": up.mime,
+                        }),
+                    )
+                }
+            };
+            let extra_str = extra_val.to_string();
+            let write_resp = self
+                .write_message(chat_id, write_msg, msg_type, &extra_str)
+                .await
+                .with_context(|| {
+                    format!(
+                        "fallback HTTP media WRITE failed (rd={is_redirect}, type={msg_type})"
+                    )
+                })?;
+            if let Ok(cl) = write_resp.get_document("chatLog") {
+                return Ok(Some(cl.clone()));
+            }
+            let log_id = bson_i64(&write_resp, &["logId"]).unwrap_or(0);
+            if log_id > 0 {
+                let send_at = bson_i64(&write_resp, &["sendAt"]).unwrap_or(0);
+                return Ok(Some(doc! {
+                    "chatId": chat_id,
+                    "logId": log_id,
+                    "authorId": session.user_id,
+                    "type": msg_type,
+                    "message": write_msg,
+                    "attachment": extra_str,
+                    "sendAt": send_at,
+                }));
+            }
+            return Ok(None);
+        }
+
+        if vhost.is_empty() {
+            eprintln!(
+                "[cutefish-kakao] SHIP response missing vhost: keys={keys:?} body={}",
+                ship_resp.body
+            );
+            return Err(anyhow!("SHIP response missing vhost (keys={keys:?})"));
+        }
+        Err(anyhow!("SHIP response missing port (keys={keys:?})"))
     }
 
     pub fn close(self) {
@@ -628,6 +885,13 @@ async fn upload_v2sl_post(
     height: i32,
     file_name: &str,
 ) -> Result<Option<Document>> {
+    eprintln!(
+        "[cutefish-kakao] V2SL upload start chat_id={chat_id} type={msg_type} size={} host={vhost}:{port}",
+        data.len()
+    );
+    let timeout_secs = (60_u64 + (data.len() as u64 / (100 * 1024))).min(300);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+
     let mut tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((vhost, port)))
         .await
         .context("upload TCP connect timeout")?
@@ -635,8 +899,12 @@ async fn upload_v2sl_post(
 
     let v2sl = V2slCipher::new();
     let handshake = v2sl.build_handshake_packet()?;
-    tcp.write_all(&handshake).await?;
-    tcp.flush().await?;
+    timeout_at(deadline, tcp.write_all(&handshake))
+        .await
+        .context("upload handshake write timeout")??;
+    timeout_at(deadline, tcp.flush())
+        .await
+        .context("upload handshake flush timeout")??;
 
     let mut post_body = doc! {
         "k": key,
@@ -644,9 +912,10 @@ async fn upload_v2sl_post(
         "t": msg_type,
         "u": user_id,
         "os": AGENT,
-        "av": APP_VERSION,
+        "av": LOCO_APP_VERSION,
         "nt": NETWORK_TYPE,
         "mm": MCCMNC,
+        "dt": 2_i32,
         "f": file_name,
         "c": chat_id,
         "mid": 1_i64,
@@ -659,10 +928,13 @@ async fn upload_v2sl_post(
 
     let post_pkt = LocoPacket::new(1, "POST", post_body);
     let post_enc = v2sl.encrypt_frame(&post_pkt.encode()?)?;
-    tcp.write_all(&post_enc).await?;
-    tcp.flush().await?;
+    timeout_at(deadline, tcp.write_all(&post_enc))
+        .await
+        .context("upload POST write timeout")??;
+    timeout_at(deadline, tcp.flush())
+        .await
+        .context("upload POST flush timeout")??;
 
-    let deadline = Instant::now() + Duration::from_secs(60);
     let mut reader = V2slPacketReader::default();
 
     let post_resp = reader.read_packet(&mut tcp, &v2sl, deadline).await?;
@@ -673,14 +945,22 @@ async fn upload_v2sl_post(
     let offset = bson_i64(&post_resp.body, &["o"])
         .unwrap_or(0)
         .clamp(0, data.len() as i64) as usize;
+    eprintln!(
+        "[cutefish-kakao] V2SL POST ok chat_id={chat_id} offset={offset} streaming={} bytes",
+        data.len().saturating_sub(offset)
+    );
 
     // Stream remaining file payload in 64KB encrypted V2SL frames
     if offset < data.len() {
         for chunk in data[offset..].chunks(64 * 1024) {
             let enc_chunk = v2sl.encrypt_frame(chunk)?;
-            tcp.write_all(&enc_chunk).await?;
+            timeout_at(deadline, tcp.write_all(&enc_chunk))
+                .await
+                .context("upload payload write timeout")??;
         }
-        tcp.flush().await?;
+        timeout_at(deadline, tcp.flush())
+            .await
+            .context("upload payload flush timeout")??;
     }
 
     let complete_pkt = loop {
@@ -689,13 +969,18 @@ async fn upload_v2sl_post(
             break pkt;
         }
     };
+    let chat_log = complete_pkt.body.get_document("chatLog").ok().cloned();
+    eprintln!(
+        "[cutefish-kakao] V2SL COMPLETE chat_id={chat_id} status={} has_chatlog={}",
+        complete_pkt.status(),
+        chat_log.is_some()
+    );
     if complete_pkt.status() != 0 {
         return Err(anyhow!(
             "upload completion failed status={}",
             complete_pkt.status()
         ));
     }
-    let chat_log = complete_pkt.body.get_document("chatLog").ok().cloned();
     let _ = tcp.shutdown().await;
     Ok(chat_log)
 }

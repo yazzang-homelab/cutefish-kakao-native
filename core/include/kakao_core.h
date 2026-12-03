@@ -34,6 +34,16 @@ char* kakao_core_poll_event(KakaoCore* core);
 /* Frees a UTF-8 string returned by kakao_core_poll_event(). */
 void kakao_core_free_string(char* ptr);
 
+/* Downloads a public Kakao CDN URL into cache_dir/media/<sha1>.<ext>.
+ * Blocking call safe to invoke from UI worker threads.
+ * Writes HTTP status (200 on success/cache hit, or error code/0) to out_http_status if non-NULL.
+ * Returns newly allocated local path UTF-8 string (free with kakao_core_free_string) or NULL on failure.
+ */
+char* kakao_core_download_public_media(const char* url,
+                                       const char* cache_dir,
+                                       const char* ext,
+                                       int* out_http_status);
+
 #ifdef __cplusplus
 }
 #endif

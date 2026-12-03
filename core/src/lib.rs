@@ -3,6 +3,7 @@ pub mod config;
 pub mod demo;
 pub mod engine;
 pub mod ffi;
+pub mod ipc;
 pub mod loco;
 pub mod media;
 pub mod models;

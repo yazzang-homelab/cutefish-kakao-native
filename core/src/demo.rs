@@ -7,9 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::engine::{CoreCommand, EventQueue};
+use crate::media::base64_decode;
 use crate::models::{
-    format_message_preview, ChatMessage, FriendInfo, MemberInfo, RoomSummary,
-    CHAT_TYPE_DELETED_MASK,
+    base_msg_type, format_message_preview, is_deleted_type, ChatMessage, FriendInfo, MemberInfo,
+    RoomSummary, WatermarkInfo, CHAT_TYPE_DELETED_MASK,
 };
 
 pub struct DemoBackend {
@@ -18,6 +19,7 @@ pub struct DemoBackend {
     friends: Vec<FriendInfo>,
     rooms: HashMap<i64, RoomSummary>,
     members: HashMap<i64, Vec<MemberInfo>>,
+    watermarks: HashMap<i64, Vec<WatermarkInfo>>,
     messages: HashMap<i64, Vec<ChatMessage>>,
 }
 
@@ -62,6 +64,7 @@ impl DemoBackend {
 
         let mut rooms = HashMap::new();
         let mut members = HashMap::new();
+        let mut watermarks = HashMap::new();
         let mut messages = HashMap::new();
 
         // Room 1: 1:1 with 김민수
@@ -85,6 +88,13 @@ impl DemoBackend {
             vec![
                 MemberInfo { user_id: my_id, nickname: "나".into(), profile_image_url: String::new() },
                 MemberInfo { user_id: 2001, nickname: "김민수".into(), profile_image_url: String::new() },
+            ],
+        );
+        watermarks.insert(
+            r1,
+            vec![
+                WatermarkInfo { user_id: my_id, watermark: 1002 },
+                WatermarkInfo { user_id: 2001, watermark: 1004 },
             ],
         );
         messages.insert(
@@ -140,6 +150,15 @@ impl DemoBackend {
                 MemberInfo { user_id: 2001, nickname: "김민수".into(), profile_image_url: String::new() },
                 MemberInfo { user_id: 2002, nickname: "이서연".into(), profile_image_url: String::new() },
                 MemberInfo { user_id: 2003, nickname: "박지훈".into(), profile_image_url: String::new() },
+            ],
+        );
+        watermarks.insert(
+            r2,
+            vec![
+                WatermarkInfo { user_id: my_id, watermark: 2002 },
+                WatermarkInfo { user_id: 2001, watermark: 2004 },
+                WatermarkInfo { user_id: 2002, watermark: 2004 },
+                WatermarkInfo { user_id: 2003, watermark: 2002 },
             ],
         );
         messages.insert(
@@ -199,6 +218,10 @@ impl DemoBackend {
             r3,
             vec![MemberInfo { user_id: my_id, nickname: "나".into(), profile_image_url: String::new() }],
         );
+        watermarks.insert(
+            r3,
+            vec![WatermarkInfo { user_id: my_id, watermark: 3001 }],
+        );
         messages.insert(
             r3,
             vec![ChatMessage {
@@ -215,6 +238,7 @@ impl DemoBackend {
             friends,
             rooms,
             members,
+            watermarks,
             messages,
         }
     }
@@ -281,11 +305,13 @@ impl DemoBackend {
             CoreCommand::OpenRoom { chat_id } => {
                 if let Some(room) = self.rooms.get(&chat_id).cloned() {
                     let members = self.members.get(&chat_id).cloned().unwrap_or_default();
+                    let wms = self.watermarks.get(&chat_id).cloned().unwrap_or_default();
                     let msgs = self.messages.get(&chat_id).cloned().unwrap_or_default();
                     queue.push(json!({
                         "event": "room_opened",
                         "room": room,
                         "members": members,
+                        "watermarks": wms,
                         "messages": msgs,
                         "has_more": false,
                     }));
@@ -326,6 +352,13 @@ impl DemoBackend {
                             MemberInfo { user_id, nickname: nick, profile_image_url: String::new() },
                         ],
                     );
+                    self.watermarks.insert(
+                        target_chat_id,
+                        vec![
+                            WatermarkInfo { user_id: self.my_id, watermark: 0 },
+                            WatermarkInfo { user_id, watermark: 0 },
+                        ],
+                    );
                     self.messages.entry(target_chat_id).or_default();
                 }
                 queue.push(json!({
@@ -335,13 +368,194 @@ impl DemoBackend {
                 }));
                 let room = self.rooms.get(&target_chat_id).cloned().unwrap();
                 let members = self.members.get(&target_chat_id).cloned().unwrap_or_default();
+                let wms = self.watermarks.get(&target_chat_id).cloned().unwrap_or_default();
                 let msgs = self.messages.get(&target_chat_id).cloned().unwrap_or_default();
                 queue.push(json!({
                     "event": "room_opened",
                     "room": room,
                     "members": members,
+                    "watermarks": wms,
                     "messages": msgs,
                     "has_more": false,
+                }));
+            }
+            CoreCommand::CreateChat { member_ids, title } => {
+                if member_ids.is_empty() {
+                    return None;
+                }
+                let target_chat_id = if member_ids.len() == 1 && member_ids[0] == 2001 {
+                    90001
+                } else {
+                    92000 + (self.next_log_id.fetch_add(1, Ordering::Relaxed) % 1000)
+                };
+                if !self.rooms.contains_key(&target_chat_id) {
+                    let mut ms = vec![MemberInfo {
+                        user_id: self.my_id,
+                        nickname: "나".into(),
+                        profile_image_url: String::new(),
+                    }];
+                    let mut wms = vec![WatermarkInfo {
+                        user_id: self.my_id,
+                        watermark: 0,
+                    }];
+                    let mut nicks = Vec::new();
+                    for uid in &member_ids {
+                        if *uid == self.my_id {
+                            continue;
+                        }
+                        let nick = self
+                            .friends
+                            .iter()
+                            .find(|f| f.user_id == *uid)
+                            .map(|f| f.nickname.clone())
+                            .unwrap_or_else(|| format!("사용자 {uid}"));
+                        nicks.push(nick.clone());
+                        ms.push(MemberInfo {
+                            user_id: *uid,
+                            nickname: nick,
+                            profile_image_url: String::new(),
+                        });
+                        wms.push(WatermarkInfo {
+                            user_id: *uid,
+                            watermark: 0,
+                        });
+                    }
+                    let room_title = if !title.trim().is_empty() {
+                        title.trim().to_string()
+                    } else {
+                        nicks.join(", ")
+                    };
+                    let kind = if ms.len() > 2 { "MultiChat" } else { "DirectChat" };
+                    let count = ms.len() as i32;
+                    self.rooms.insert(
+                        target_chat_id,
+                        RoomSummary {
+                            chat_id: target_chat_id,
+                            title: room_title,
+                            kind: kind.into(),
+                            member_count: count,
+                            unread_count: 0,
+                            last_message: String::new(),
+                            last_log_id: 0,
+                            last_seen_log_id: 0,
+                            last_send_at: now_unix(),
+                        },
+                    );
+                    self.members.insert(target_chat_id, ms);
+                    self.watermarks.insert(target_chat_id, wms);
+                    self.messages.entry(target_chat_id).or_default();
+                }
+                queue.push(json!({
+                    "event": "rooms_updated",
+                    "rooms": self.sorted_rooms(),
+                    "total_unread": self.total_unread(),
+                }));
+                let room = self.rooms.get(&target_chat_id).cloned().unwrap();
+                let members = self.members.get(&target_chat_id).cloned().unwrap_or_default();
+                let wms = self.watermarks.get(&target_chat_id).cloned().unwrap_or_default();
+                let msgs = self.messages.get(&target_chat_id).cloned().unwrap_or_default();
+                queue.push(json!({
+                    "event": "room_opened",
+                    "room": room,
+                    "members": members,
+                    "watermarks": wms,
+                    "messages": msgs,
+                    "has_more": false,
+                }));
+            }
+            CoreCommand::InviteMembers {
+                chat_id,
+                member_ids,
+            } => {
+                if let Some(ms) = self.members.get_mut(&chat_id) {
+                    let wms = self.watermarks.entry(chat_id).or_default();
+                    for uid in member_ids {
+                        if uid > 0 && !ms.iter().any(|m| m.user_id == uid) {
+                            let nick = self
+                                .friends
+                                .iter()
+                                .find(|f| f.user_id == uid)
+                                .map(|f| f.nickname.clone())
+                                .unwrap_or_else(|| format!("사용자 {uid}"));
+                            ms.push(MemberInfo {
+                                user_id: uid,
+                                nickname: nick,
+                                profile_image_url: String::new(),
+                            });
+                            wms.push(WatermarkInfo {
+                                user_id: uid,
+                                watermark: 0,
+                            });
+                        }
+                    }
+                    let count = ms.len() as i32;
+                    let members_clone = ms.clone();
+                    if let Some(room) = self.rooms.get_mut(&chat_id) {
+                        room.member_count = count;
+                        queue.push(json!({
+                            "event": "room_updated",
+                            "chat_id": chat_id,
+                            "room": room.clone(),
+                            "members": members_clone,
+                        }));
+                    }
+                    queue.push(json!({
+                        "event": "rooms_updated",
+                        "rooms": self.sorted_rooms(),
+                        "total_unread": self.total_unread(),
+                    }));
+                    queue.push(json!({
+                        "event": "toast",
+                        "chat_id": chat_id,
+                        "level": "info",
+                        "message": "멤버를 초대했습니다.",
+                    }));
+                }
+            }
+            CoreCommand::SetRoomTitle { chat_id, title } => {
+                let trimmed = title.trim();
+                if !trimmed.is_empty() {
+                    if let Some(room) = self.rooms.get_mut(&chat_id) {
+                        room.title = trimmed.to_string();
+                        let members = self.members.get(&chat_id).cloned().unwrap_or_default();
+                        queue.push(json!({
+                            "event": "room_updated",
+                            "chat_id": chat_id,
+                            "room": room.clone(),
+                            "members": members,
+                        }));
+                        queue.push(json!({
+                            "event": "rooms_updated",
+                            "rooms": self.sorted_rooms(),
+                            "total_unread": self.total_unread(),
+                        }));
+                        queue.push(json!({
+                            "event": "toast",
+                            "chat_id": chat_id,
+                            "level": "info",
+                            "message": "채팅방 이름이 변경되었습니다.",
+                        }));
+                    }
+                }
+            }
+            CoreCommand::LeaveRoom { chat_id } => {
+                self.rooms.remove(&chat_id);
+                self.members.remove(&chat_id);
+                self.watermarks.remove(&chat_id);
+                self.messages.remove(&chat_id);
+                queue.push(json!({
+                    "event": "room_left",
+                    "chat_id": chat_id,
+                }));
+                queue.push(json!({
+                    "event": "rooms_updated",
+                    "rooms": self.sorted_rooms(),
+                    "total_unread": self.total_unread(),
+                }));
+                queue.push(json!({
+                    "event": "toast",
+                    "level": "info",
+                    "message": "채팅방에서 나갔습니다.",
                 }));
             }
             CoreCommand::MarkRead { chat_id, log_id } => {
@@ -349,6 +563,16 @@ impl DemoBackend {
                     room.unread_count = 0;
                     room.last_seen_log_id = room.last_seen_log_id.max(log_id);
                 }
+                let wms = self.watermarks.entry(chat_id).or_default();
+                if let Some(w) = wms.iter_mut().find(|w| w.user_id == self.my_id) {
+                    w.watermark = w.watermark.max(log_id);
+                } else {
+                    wms.push(WatermarkInfo {
+                        user_id: self.my_id,
+                        watermark: log_id,
+                    });
+                }
+                let wms_clone = wms.clone();
                 if let Some(msgs) = self.messages.get_mut(&chat_id) {
                     for m in msgs.iter_mut() {
                         if m.log_id <= log_id && !m.is_mine && m.unread_count > 0 {
@@ -361,6 +585,7 @@ impl DemoBackend {
                         "user_id": self.my_id,
                         "watermark": log_id,
                         "messages": msgs,
+                        "watermarks": wms_clone,
                     }));
                 }
                 queue.push(json!({
@@ -376,6 +601,21 @@ impl DemoBackend {
                 }
                 let log_id = self.next_log_id.fetch_add(1, Ordering::Relaxed);
                 let now = now_unix();
+                let member_count = self
+                    .rooms
+                    .get(&chat_id)
+                    .map(|r| r.member_count)
+                    .unwrap_or(2);
+                let unread = if chat_id == 90003 || member_count <= 1 {
+                    0
+                } else {
+                    (member_count - 1).max(0)
+                };
+                if let Some(wms) = self.watermarks.get_mut(&chat_id) {
+                    if let Some(w) = wms.iter_mut().find(|w| w.user_id == self.my_id) {
+                        w.watermark = w.watermark.max(log_id);
+                    }
+                }
                 let msg = ChatMessage {
                     chat_id,
                     log_id,
@@ -386,7 +626,7 @@ impl DemoBackend {
                     attachment: String::new(),
                     local_media_path: String::new(),
                     send_at: now,
-                    unread_count: 1,
+                    unread_count: unread,
                     is_mine: true,
                 };
                 self.messages.entry(chat_id).or_default().push(msg.clone());
@@ -407,24 +647,115 @@ impl DemoBackend {
                     return Some((chat_id, trimmed.to_string()));
                 }
             }
-            CoreCommand::SendFile { chat_id, path } => {
-                let p = Path::new(&path);
-                let name = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("attachment")
-                    .to_string();
-                let ext = p
+            CoreCommand::SendReply {
+                chat_id,
+                text,
+                src_log_id,
+                src_user_id,
+                src_type,
+                src_message,
+            } => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let log_id = self.next_log_id.fetch_add(1, Ordering::Relaxed);
+                let now = now_unix();
+                let member_count = self
+                    .rooms
+                    .get(&chat_id)
+                    .map(|r| r.member_count)
+                    .unwrap_or(2);
+                let unread = if chat_id == 90003 || member_count <= 1 {
+                    0
+                } else {
+                    (member_count - 1).max(0)
+                };
+                let attachment = json!({
+                    "attach_only": false,
+                    "attach_type": 1,
+                    "src_logId": src_log_id,
+                    "src_userId": src_user_id,
+                    "src_type": src_type,
+                    "src_message": src_message,
+                })
+                .to_string();
+                let msg = ChatMessage {
+                    chat_id,
+                    log_id,
+                    author_id: self.my_id,
+                    author_name: "나".into(),
+                    msg_type: 26,
+                    text: trimmed.to_string(),
+                    attachment,
+                    local_media_path: String::new(),
+                    send_at: now,
+                    unread_count: unread,
+                    is_mine: true,
+                };
+                self.messages.entry(chat_id).or_default().push(msg.clone());
+                if let Some(room) = self.rooms.get_mut(&chat_id) {
+                    room.last_message = trimmed.to_string();
+                    room.last_log_id = log_id;
+                    room.last_seen_log_id = log_id;
+                    room.last_send_at = now;
+                    queue.push(json!({
+                        "event": "new_message",
+                        "chat_id": chat_id,
+                        "message": msg,
+                        "room_preview": room.clone(),
+                        "total_unread": self.total_unread(),
+                    }));
+                }
+                if chat_id != 90003 {
+                    return Some((chat_id, trimmed.to_string()));
+                }
+            }
+            CoreCommand::SendFile {
+                chat_id,
+                path,
+                file_name,
+                data_base64,
+            } => {
+                let name = if !file_name.trim().is_empty() {
+                    file_name.trim().to_string()
+                } else {
+                    Path::new(&path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("attachment")
+                        .to_string()
+                };
+                let ext = Path::new(&name)
                     .extension()
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_lowercase();
-                let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
+                let decoded = if !data_base64.is_empty() {
+                    base64_decode(&data_base64).ok()
+                } else {
+                    None
+                };
+                let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
+                    || decoded
+                        .as_ref()
+                        .is_some_and(|b| crate::media::detect_media_type(b, &ext).0 == 2);
                 let msg_type = if is_img { 2 } else { 18 };
                 let log_id = self.next_log_id.fetch_add(1, Ordering::Relaxed);
                 let now = now_unix();
-                let attachment = json!({ "name": name }).to_string();
+                let size = decoded.as_ref().map(|b| b.len()).unwrap_or(0);
+                let attachment = json!({ "name": name, "s": size }).to_string();
                 let preview = format_message_preview(msg_type, &name, &attachment);
+                let member_count = self
+                    .rooms
+                    .get(&chat_id)
+                    .map(|r| r.member_count)
+                    .unwrap_or(2);
+                let unread = if chat_id == 90003 || member_count <= 1 {
+                    0
+                } else {
+                    (member_count - 1).max(0)
+                };
                 let msg = ChatMessage {
                     chat_id,
                     log_id,
@@ -433,9 +764,13 @@ impl DemoBackend {
                     msg_type,
                     text: if is_img { String::new() } else { name.clone() },
                     attachment,
-                    local_media_path: if is_img { path.clone() } else { String::new() },
+                    local_media_path: if is_img && !path.is_empty() {
+                        path.clone()
+                    } else {
+                        String::new()
+                    },
                     send_at: now,
-                    unread_count: 1,
+                    unread_count: unread,
                     is_mine: true,
                 };
                 self.messages.entry(chat_id).or_default().push(msg.clone());
@@ -452,6 +787,55 @@ impl DemoBackend {
                         "total_unread": self.total_unread(),
                     }));
                 }
+            }
+            CoreCommand::DeleteMessage { chat_id, log_id } => {
+                if let Some(msgs) = self.messages.get_mut(&chat_id) {
+                    for m in msgs.iter_mut() {
+                        if m.log_id == log_id {
+                            m.msg_type = base_msg_type(m.msg_type) | CHAT_TYPE_DELETED_MASK;
+                            m.text = "삭제된 메시지입니다.".to_string();
+                            m.attachment.clear();
+                            m.local_media_path.clear();
+                        }
+                    }
+                }
+                if let Some(room) = self.rooms.get_mut(&chat_id) {
+                    if log_id >= room.last_log_id {
+                        room.last_message = "삭제된 메시지입니다.".to_string();
+                    }
+                    queue.push(json!({
+                        "event": "message_deleted",
+                        "chat_id": chat_id,
+                        "log_id": log_id,
+                        "room_preview": room.clone(),
+                        "total_unread": self.total_unread(),
+                    }));
+                }
+            }
+            CoreCommand::SearchMessages { chat_id, query } => {
+                let q = query.trim().to_lowercase();
+                let matched: Vec<ChatMessage> = self
+                    .messages
+                    .get(&chat_id)
+                    .map(|list| {
+                        list.iter()
+                            .filter(|m| {
+                                !q.is_empty()
+                                    && base_msg_type(m.msg_type) != 0
+                                    && !is_deleted_type(m.msg_type)
+                                    && (m.text.to_lowercase().contains(&q)
+                                        || m.author_name.to_lowercase().contains(&q))
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                queue.push(json!({
+                    "event": "search_results",
+                    "chat_id": chat_id,
+                    "query": query,
+                    "messages": matched,
+                }));
             }
             CoreCommand::Logout => {
                 queue.push(json!({
@@ -493,10 +877,20 @@ impl DemoBackend {
             unread_count: 0,
             is_mine: false,
         };
+        let wms = self.watermarks.entry(chat_id).or_default();
+        if let Some(w) = wms.iter_mut().find(|w| w.user_id == author_id) {
+            w.watermark = w.watermark.max(log_id);
+        } else {
+            wms.push(WatermarkInfo {
+                user_id: author_id,
+                watermark: log_id,
+            });
+        }
+        let wms_clone = wms.clone();
         if let Some(list) = self.messages.get_mut(&chat_id) {
             for m in list.iter_mut() {
                 if m.is_mine && m.unread_count > 0 {
-                    m.unread_count = 0;
+                    m.unread_count = (m.unread_count - 1).max(0);
                 }
             }
             list.push(msg.clone());
@@ -506,6 +900,7 @@ impl DemoBackend {
                 "user_id": author_id,
                 "watermark": log_id - 1,
                 "messages": list,
+                "watermarks": wms_clone,
             }));
         }
         if let Some(room) = self.rooms.get_mut(&chat_id) {

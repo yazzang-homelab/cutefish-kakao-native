@@ -2,11 +2,17 @@
 
 #include <algorithm>
 #include <cctype>
+#include <unordered_set>
 
+#include "base/event_loop.h"
+#include "ui/check_box.h"
 #include "ui/geometry.h"
 #include "ui/header_button.h"
+#include "ui/image_view.h"
 #include "ui/layout.h"
 #include "ui/painter.h"
+#include "ui/scroll_view.h"
+#include "ui/text_field.h"
 #include "ui/theme.h"
 #include "ui/window_header.h"
 
@@ -74,6 +80,35 @@ private:
     ui::Color m_color = ui::accent::grey;
 };
 
+class PlusHeaderButton : public ui::HeaderButton
+{
+public:
+    PlusHeaderButton()
+        : ui::HeaderButton("", 30)
+    {
+        m_label = addChild<ui::Label>("+");
+        m_label->setFontSize(18);
+        m_label->setWeight(500);
+        m_label->setTextAlignment(ui::Label::TextAlignment::Center);
+        m_label->setVerticallyCentered(true);
+        m_label->setColor(ui::ColorRecipe([](const ui::ColorProvider&) {
+            return ui::Theme::current().text;
+        }));
+    }
+
+protected:
+    void layout() override
+    {
+        ui::HeaderButton::layout();
+        if (m_label) {
+            m_label->setGeometry(localRect());
+        }
+    }
+
+private:
+    ui::Label* m_label = nullptr;
+};
+
 class AvatarCircleView : public ui::View
 {
 public:
@@ -85,19 +120,66 @@ public:
         m_initial->setTextAlignment(ui::Label::TextAlignment::Center);
         m_initial->setVerticallyCentered(true);
         m_initial->setColor(ui::Color::rgb(0xFFFFFF));
+
+        m_image = addChild<ui::ImageView>();
+        m_image->setFillMode(ui::ImageView::FillMode::PreserveAspectCrop);
+        m_image->setCornerRadius(17, ui::Corners::Continuous);
+        m_image->setVisible(false);
     }
 
-    void configure(int64_t seedId, const std::string& name)
+    ~AvatarCircleView() override
     {
+        *m_alive = false;
+    }
+
+    void configure(int64_t seedId,
+                   const std::string& name,
+                   const std::string& avatarUrl,
+                   MediaCache* cache)
+    {
+        ++m_generation;
         m_bg = avatarColorForId(seedId);
         m_initial->setText(firstUtf8Char(name));
+        m_initial->setVisible(true);
+        m_image->setVisible(false);
+        m_image->setSource("");
+        m_currentUrl = avatarUrl;
+
+        if (!avatarUrl.empty() && cache) {
+            if (auto cached = cache->cachedPathIfExists(avatarUrl)) {
+                m_image->setSource(*cached);
+                m_image->setVisible(true);
+                m_initial->setVisible(false);
+            } else {
+                uint64_t gen = m_generation;
+                std::weak_ptr<bool> weakAlive = m_alive;
+                std::string wantUrl = avatarUrl;
+                cache->fetchUrl(
+                    avatarUrl, "jpg", seedId, 0, false,
+                    [this, gen, weakAlive, wantUrl](const std::string& localPath) {
+                        auto guard = weakAlive.lock();
+                        if (!guard || !*guard) return;
+                        if (localPath.empty() || m_generation != gen || m_currentUrl != wantUrl) {
+                            return;
+                        }
+                        m_image->setSource(localPath);
+                        m_image->setVisible(true);
+                        m_initial->setVisible(false);
+                        requestPaint();
+                    });
+            }
+        }
         requestPaint();
     }
 
     ui::SizeF sizeHint() const override { return {44, 44}; }
 
 protected:
-    void layout() override { m_initial->setGeometry(localRect()); }
+    void layout() override
+    {
+        m_initial->setGeometry(localRect());
+        m_image->setGeometry(localRect());
+    }
 
     void paint(ui::Painter& painter) override
     {
@@ -105,8 +187,12 @@ protected:
     }
 
 private:
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     ui::Label* m_initial = nullptr;
+    ui::ImageView* m_image = nullptr;
     ui::Color m_bg = ui::accent::blue;
+    uint64_t m_generation = 0;
+    std::string m_currentUrl;
 };
 
 class UnreadBadgeView : public ui::View
@@ -191,10 +277,15 @@ public:
         m_badge = addChild<UnreadBadgeView>();
     }
 
-    void bindRoom(const RoomSummary& room, std::function<void()> onDoubleClick)
+    void bindRoom(const RoomSummary& room,
+                  const std::string& avatarUrl,
+                  MediaCache* cache,
+                  std::function<void()> onDoubleClick,
+                  std::function<void(ui::PointF)> onRightClick)
     {
         m_onDoubleClick = std::move(onDoubleClick);
-        m_avatar->configure(room.chatId, room.title.empty() ? "?" : room.title);
+        m_onRightClick = std::move(onRightClick);
+        m_avatar->configure(room.chatId, room.title.empty() ? "?" : room.title, avatarUrl, cache);
         m_title->setText(room.title.empty() ? "대화상대 없음" : room.title);
         m_meta->setText(room.memberCount > 2 ? std::to_string(room.memberCount) : "");
         m_subtitle->setText(room.lastMessage.empty() ? "대화 내용 없음" : room.lastMessage);
@@ -204,10 +295,14 @@ public:
         requestPaint();
     }
 
-    void bindFriend(const FriendInfo& f, std::function<void()> onDoubleClick)
+    void bindFriend(const FriendInfo& f,
+                    MediaCache* cache,
+                    std::function<void()> onDoubleClick,
+                    std::function<void(ui::PointF)> onRightClick)
     {
         m_onDoubleClick = std::move(onDoubleClick);
-        m_avatar->configure(f.userId, f.nickname);
+        m_onRightClick = std::move(onRightClick);
+        m_avatar->configure(f.userId, f.nickname, f.profileImageUrl, cache);
         m_title->setText(f.nickname);
         m_meta->setText(f.favorite ? "★" : "");
         m_subtitle->setText(f.statusMessage);
@@ -226,6 +321,8 @@ protected:
     {
         if (event.button == ui::MouseButton::Left && event.clickCount >= 2 && m_onDoubleClick) {
             m_onDoubleClick();
+        } else if (event.button == ui::MouseButton::Right && m_onRightClick) {
+            m_onRightClick(event.position);
         }
     }
 
@@ -285,11 +382,13 @@ private:
     ui::Label* m_subtitle = nullptr;
     UnreadBadgeView* m_badge = nullptr;
     std::function<void()> m_onDoubleClick;
+    std::function<void(ui::PointF)> m_onRightClick;
 };
 
 } // namespace
 
-MainWindow::MainWindow()
+MainWindow::MainWindow(MediaCache& mediaCache)
+    : m_mediaCache(mediaCache)
 {
     m_window = std::make_unique<ui::Window>();
     m_window->setTitle("Cutefish KakaoTalk");
@@ -299,8 +398,12 @@ MainWindow::MainWindow()
     m_window->onCloseRequested = [this]() {
         if (onCloseRequested) onCloseRequested();
     };
+    m_toast = std::make_unique<ui::Toast>(m_window.get());
 
     m_headerMenu = std::make_unique<ui::Menu>();
+    m_headerMenu->addItem("새 채팅", [this]() {
+        openNewChatDialog();
+    });
     m_headerMenu->addItem("새로고침", [this]() {
         if (onRefresh) onRefresh();
     });
@@ -346,6 +449,18 @@ MainWindow::MainWindow()
         th.stretch = 1;
         th.fillWidth = true;
         m_titleLabel->setLayoutHints(th);
+    }
+
+    auto* addBtn = headerRow->addChild<PlusHeaderButton>();
+    addBtn->onClicked = [this]() {
+        openNewChatDialog();
+    };
+    {
+        ui::LayoutHints ah;
+        ah.alignment = ui::Alignment::Center;
+        ah.preferredWidth = 30;
+        ah.preferredHeight = 30;
+        addBtn->setLayoutHints(ah);
     }
 
     auto* menuBtn = headerRow->addChild<ui::HeaderButton>("menu", 30);
@@ -406,18 +521,40 @@ MainWindow::MainWindow()
         auto* rowView = static_cast<ListRowView*>(item);
         if (m_activeTab == 0) {
             if (row >= m_filteredFriendIdx.size()) return;
-            const auto& f = m_friends[m_filteredFriendIdx[row]];
+            const auto f = m_friends[m_filteredFriendIdx[row]];
             int64_t uid = f.userId;
-            rowView->bindFriend(f, [this, uid]() {
-                if (onOpenDm) onOpenDm(uid);
-            });
+            rowView->bindFriend(
+                f,
+                &m_mediaCache,
+                [this, uid]() {
+                    if (onOpenDm) onOpenDm(uid);
+                },
+                [this, f, rowView](ui::PointF pos) {
+                    showFriendContextMenu(f, rowView, pos);
+                });
         } else {
             if (row >= m_filteredRoomIdx.size()) return;
-            const auto& r = m_rooms[m_filteredRoomIdx[row]];
+            const auto r = m_rooms[m_filteredRoomIdx[row]];
             int64_t cid = r.chatId;
-            rowView->bindRoom(r, [this, cid]() {
-                if (onOpenRoom) onOpenRoom(cid);
-            });
+            std::string avatarUrl;
+            if (r.memberCount <= 2 && !r.title.empty()) {
+                for (const auto& f : m_friends) {
+                    if (f.nickname == r.title && !f.profileImageUrl.empty()) {
+                        avatarUrl = f.profileImageUrl;
+                        break;
+                    }
+                }
+            }
+            rowView->bindRoom(
+                r,
+                avatarUrl,
+                &m_mediaCache,
+                [this, cid]() {
+                    if (onOpenRoom) onOpenRoom(cid);
+                },
+                [this, r, rowView](ui::PointF pos) {
+                    showRoomContextMenu(r, rowView, pos);
+                });
         }
     };
     {
@@ -451,7 +588,16 @@ MainWindow::MainWindow()
     m_window->setContentView(std::move(root));
 }
 
-MainWindow::~MainWindow() = default;
+MainWindow::~MainWindow()
+{
+    *m_alive = false;
+    m_confirmDialog.reset();
+    m_newChatDialog.reset();
+    m_rowMenu.reset();
+    m_headerMenu.reset();
+    m_toast.reset();
+    m_window.reset();
+}
 
 void MainWindow::show() { m_window->show(); }
 void MainWindow::hide() { m_window->hide(); }
@@ -485,7 +631,7 @@ void MainWindow::setConnectionState(const std::string& state, const std::string&
 void MainWindow::setFriends(std::vector<FriendInfo> friends)
 {
     m_friends = std::move(friends);
-    if (m_activeTab == 0) rebuildFilteredList();
+    rebuildFilteredList();
 }
 
 void MainWindow::setRooms(std::vector<RoomSummary> rooms, int64_t totalUnread)
@@ -514,6 +660,240 @@ void MainWindow::upsertRoomPreview(const RoomSummary& room, int64_t totalUnread)
     });
     if (m_activeTab == 1) rebuildFilteredList();
     updateFooter();
+}
+
+void MainWindow::removeRoom(int64_t chatId)
+{
+    auto oldSize = m_rooms.size();
+    m_rooms.erase(
+        std::remove_if(m_rooms.begin(), m_rooms.end(), [chatId](const RoomSummary& r) {
+            return r.chatId == chatId;
+        }),
+        m_rooms.end());
+    if (m_rooms.size() != oldSize) {
+        int64_t totalUnread = 0;
+        for (const auto& r : m_rooms) {
+            totalUnread += r.unreadCount;
+        }
+        m_totalUnread = totalUnread;
+        if (m_activeTab == 1) rebuildFilteredList();
+        updateFooter();
+    }
+}
+
+void MainWindow::showToast(const std::string& message)
+{
+    if (m_toast && !message.empty()) {
+        m_toast->show(message, ui::Toast::Short);
+    }
+}
+
+void MainWindow::showRoomContextMenu(const RoomSummary& room, ui::View* anchor, ui::PointF pos)
+{
+    m_rowMenu = std::make_unique<ui::Menu>();
+    int64_t cid = room.chatId;
+    m_rowMenu->addItem("채팅방 열기", [this, cid]() {
+        if (onOpenRoom) onOpenRoom(cid);
+    });
+    if (room.unreadCount > 0 && room.lastLogId > 0) {
+        m_rowMenu->addItem("모두 읽음 표시", [this, cid]() {
+            if (onMarkRoomRead) onMarkRoomRead(cid);
+        });
+    }
+    m_rowMenu->addSeparator();
+    m_rowMenu->addItem("채팅방 나가기", [this, cid]() {
+        m_confirmDialog = std::make_unique<ui::ConfirmDialog>(
+            m_window.get(),
+            "채팅방 나가기",
+            "이 채팅방에서 나가시겠습니까?\n대화 목록에서 제거됩니다.");
+        m_confirmDialog->setConfirmText("나가기");
+        m_confirmDialog->setCancelText("취소");
+        m_confirmDialog->setDestructive(true);
+        std::weak_ptr<bool> weakAlive = m_alive;
+        auto cleanup = [this, weakAlive]() {
+            if (auto* loop = cutefish::base::EventLoop::current()) {
+                loop->post([this, weakAlive]() {
+                    auto guard = weakAlive.lock();
+                    if (!guard || !*guard) return;
+                    m_confirmDialog.reset();
+                });
+            }
+        };
+        m_confirmDialog->onAccepted = [this, cid, cleanup]() {
+            if (onLeaveRoom) onLeaveRoom(cid);
+            cleanup();
+        };
+        m_confirmDialog->onRejected = cleanup;
+        m_confirmDialog->show();
+    });
+    m_rowMenu->popup(m_window.get(), anchor ? anchor->mapToWindow(pos) : pos);
+}
+
+void MainWindow::showFriendContextMenu(const FriendInfo& fr, ui::View* anchor, ui::PointF pos)
+{
+    m_rowMenu = std::make_unique<ui::Menu>();
+    int64_t uid = fr.userId;
+    m_rowMenu->addItem("1:1 채팅 시작", [this, uid]() {
+        if (onOpenDm) onOpenDm(uid);
+    });
+    m_rowMenu->popup(m_window.get(), anchor ? anchor->mapToWindow(pos) : pos);
+}
+
+void MainWindow::openNewChatDialog()
+{
+    if (m_friends.empty()) {
+        showToast("친구 목록이 비어 있습니다.");
+        return;
+    }
+
+    m_newChatDialog = std::make_unique<ui::DialogWindow>(m_window.get(), "새 채팅 만들기", 360);
+    m_newChatDialog->setHeight(480);
+
+    std::weak_ptr<bool> weakAlive = m_alive;
+    m_newChatDialog->onClosed = [this, weakAlive]() {
+        if (auto* loop = cutefish::base::EventLoop::current()) {
+            loop->post([this, weakAlive]() {
+                auto guard = weakAlive.lock();
+                if (!guard || !*guard) return;
+                m_newChatDialog.reset();
+            });
+        }
+    };
+
+    auto content = std::make_unique<ui::Column>();
+    content->setMargins({0, 4, 0, 0});
+    content->setSpacing(10);
+
+    auto* titleField = content->addChild<ui::TextField>();
+    titleField->setPlaceholder("그룹 채팅방 이름 (선택 · 1명 선택 시 1:1 채팅)");
+    {
+        ui::LayoutHints lh;
+        lh.fillWidth = true;
+        lh.preferredHeight = 36;
+        titleField->setLayoutHints(lh);
+    }
+
+    auto* searchField = content->addChild<ui::SearchField>();
+    searchField->setPlaceholder("친구 검색...");
+    {
+        ui::LayoutHints lh;
+        lh.fillWidth = true;
+        lh.preferredHeight = 34;
+        searchField->setLayoutHints(lh);
+    }
+
+    auto* scroll = content->addChild<ui::ScrollView>();
+    {
+        ui::LayoutHints lh;
+        lh.fillWidth = true;
+        lh.fillHeight = true;
+        lh.stretch = 1;
+        scroll->setLayoutHints(lh);
+    }
+
+    auto listCol = std::make_unique<ui::Column>();
+    listCol->setSpacing(4);
+    listCol->setMargins({2, 4, 2, 4});
+    auto* listColPtr = listCol.get();
+    scroll->setContentView(std::move(listCol));
+
+    auto selectedIds = std::make_shared<std::unordered_set<int64_t>>();
+    auto* countLabel = content->addChild<ui::Label>("선택된 친구: 0명");
+    countLabel->setFontSize(12);
+    countLabel->setColor(ui::ColorRecipe([](const ui::ColorProvider&) {
+        return ui::Theme::current().disabledText;
+    }));
+    {
+        ui::LayoutHints lh;
+        lh.fillWidth = true;
+        countLabel->setLayoutHints(lh);
+    }
+
+    auto rebuildList = [this, listColPtr, searchField, selectedIds, countLabel]() {
+        while (!listColPtr->children().empty()) {
+            listColPtr->takeChild(listColPtr->children().back().get());
+        }
+        const std::string q = searchField->text();
+        for (const auto& f : m_friends) {
+            if (!containsCaseInsensitive(f.nickname, q) &&
+                !containsCaseInsensitive(f.statusMessage, q)) {
+                continue;
+            }
+            std::string label = f.nickname;
+            if (!f.statusMessage.empty()) {
+                label += "  (" + f.statusMessage + ")";
+            }
+            auto* cb = listColPtr->addChild<ui::CheckBox>(label);
+            cb->setChecked(selectedIds->count(f.userId) > 0);
+            int64_t uid = f.userId;
+            cb->onToggled = [selectedIds, uid, countLabel](bool checked) {
+                if (checked) selectedIds->insert(uid);
+                else selectedIds->erase(uid);
+                countLabel->setText("선택된 친구: " + std::to_string(selectedIds->size()) + "명");
+            };
+            ui::LayoutHints cbh;
+            cbh.fillWidth = true;
+            cbh.preferredHeight = 32;
+            cb->setLayoutHints(cbh);
+        }
+        listColPtr->requestLayout();
+    };
+    rebuildList();
+    searchField->onTextChanged = [rebuildList]() {
+        rebuildList();
+    };
+
+    auto* btnRow = content->addChild<ui::Row>();
+    btnRow->setSpacing(8);
+    {
+        ui::LayoutHints lh;
+        lh.fillWidth = true;
+        lh.preferredHeight = 36;
+        btnRow->setLayoutHints(lh);
+    }
+    auto* spacer = btnRow->addChild<ui::View>();
+    {
+        ui::LayoutHints sh;
+        sh.stretch = 1;
+        sh.fillWidth = true;
+        spacer->setLayoutHints(sh);
+    }
+    auto* cancelBtn = btnRow->addChild<ui::DialogButton>("취소", false);
+    cancelBtn->onClicked = [this]() {
+        if (m_newChatDialog) m_newChatDialog->close();
+    };
+    {
+        ui::LayoutHints bh;
+        bh.preferredWidth = 80;
+        bh.preferredHeight = 34;
+        cancelBtn->setLayoutHints(bh);
+    }
+
+    auto* createBtn = btnRow->addChild<ui::DialogButton>("채팅 시작", true);
+    createBtn->onClicked = [this, selectedIds, titleField]() {
+        if (selectedIds->empty()) {
+            showToast("대화 상대를 1명 이상 선택하세요.");
+            return;
+        }
+        std::vector<int64_t> ids(selectedIds->begin(), selectedIds->end());
+        std::sort(ids.begin(), ids.end());
+        std::string title = titleField->text();
+        if (ids.size() == 1 && title.empty()) {
+            if (onOpenDm) onOpenDm(ids[0]);
+        } else {
+            if (onCreateChat) onCreateChat(ids, title);
+        }
+        if (m_newChatDialog) m_newChatDialog->close();
+    };
+    {
+        ui::LayoutHints bh;
+        bh.preferredWidth = 96;
+        bh.preferredHeight = 34;
+        createBtn->setLayoutHints(bh);
+    }
+
+    m_newChatDialog->setContentView(std::move(content));
+    m_newChatDialog->show();
 }
 
 void MainWindow::rebuildFilteredList()
@@ -547,7 +927,7 @@ void MainWindow::updateFooter()
     if (m_totalUnread > 0) {
         text += " · 안읽음 " + std::to_string(m_totalUnread);
     }
-    text += " · 더블클릭해 독립 채팅창 열기";
+    text += " · 더블클릭: 열기 · 우클릭: 메뉴";
     m_footerLabel->setText(text);
 }
 

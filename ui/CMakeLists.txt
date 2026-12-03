@@ -14,6 +14,8 @@ set(KAKAO_CORE_LIBDIR "${CMAKE_SOURCE_DIR}/../core/target/release")
 add_executable(cutefish-kakao
     src/main.cpp
     src/core_bridge.cpp
+    src/media_cache.cpp
+    src/image_viewer.cpp
     src/login_window.cpp
     src/main_window.cpp
     src/chat_window.cpp

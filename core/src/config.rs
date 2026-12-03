@@ -11,6 +11,7 @@ use sha2::{Digest, Sha512};
 
 pub const AGENT: &str = "android";
 pub const APP_VERSION: &str = "26.8.2";
+pub const LOCO_APP_VERSION: &str = "25.9.2";
 pub const OS_VERSION: &str = "13";
 pub const API_LEVEL: &str = "33";
 pub const LANGUAGE: &str = "ko";

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -6,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{
     base_msg_type, is_deleted_type, parse_feed_message, ChatMessage, FeedAction, FriendInfo,
-    MemberInfo, RoomSummary, CHAT_TYPE_DELETED_MASK,
+    MemberInfo, RoomSummary, WatermarkInfo, CHAT_TYPE_DELETED_MASK,
 };
 
 pub struct Store {
@@ -69,6 +70,12 @@ impl Store {
                 chat_id INTEGER NOT NULL,
                 log_id INTEGER NOT NULL,
                 PRIMARY KEY (chat_id, log_id)
+            );
+            CREATE TABLE IF NOT EXISTS room_watermarks (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                watermark INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, user_id)
             );
             ",
         )?;
@@ -406,7 +413,7 @@ impl Store {
                     text = CASE WHEN (excluded.msg_type & 16384) != 0 OR (messages.msg_type & 16384) != 0 THEN '삭제된 메시지입니다.' ELSE excluded.text END,
                     attachment = CASE WHEN (excluded.msg_type & 16384) != 0 OR (messages.msg_type & 16384) != 0 THEN '' ELSE excluded.attachment END,
                     local_media_path = CASE WHEN (excluded.msg_type & 16384) != 0 OR (messages.msg_type & 16384) != 0 THEN '' WHEN excluded.local_media_path != '' THEN excluded.local_media_path ELSE messages.local_media_path END,
-                    unread_count = CASE WHEN excluded.unread_count >= 0 THEN MIN(messages.unread_count, excluded.unread_count) ELSE messages.unread_count END",
+                    unread_count = CASE WHEN excluded.unread_count >= 0 THEN excluded.unread_count ELSE messages.unread_count END",
             )?;
             for m in msgs {
                 let recorded_deleted: i64 = del_check
@@ -444,6 +451,7 @@ impl Store {
                 ])?;
             }
         }
+        tx.execute("UPDATE messages SET unread_count = 0 WHERE unread_count < 0", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -499,6 +507,16 @@ impl Store {
         .unwrap_or(0)
     }
 
+    pub fn min_log_id(&self, chat_id: i64) -> i64 {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COALESCE(MIN(log_id), 0) FROM messages WHERE chat_id = ?1",
+            params![chat_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
     pub fn count_older_than(&self, chat_id: i64, log_id: i64) -> bool {
         let conn = self.conn.lock().unwrap();
         let cnt: i64 = conn
@@ -523,6 +541,217 @@ impl Store {
             params![chat_id, log_id, local_path],
         )?;
         Ok(())
+    }
+
+    pub fn replace_room_watermarks(&self, chat_id: i64, watermarks: &[WatermarkInfo]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut existing: HashMap<i64, i64> = HashMap::new();
+        {
+            let mut sel = tx.prepare(
+                "SELECT user_id, watermark FROM room_watermarks WHERE chat_id = ?1",
+            )?;
+            let rows = sel.query_map(params![chat_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in rows.flatten() {
+                existing.insert(row.0, row.1);
+            }
+        }
+        tx.execute("DELETE FROM room_watermarks WHERE chat_id = ?1", params![chat_id])?;
+        {
+            let mut ins = tx.prepare(
+                "INSERT INTO room_watermarks (chat_id, user_id, watermark) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(chat_id, user_id) DO UPDATE SET watermark = MAX(room_watermarks.watermark, excluded.watermark)",
+            )?;
+            for wm in watermarks {
+                if wm.user_id <= 0 {
+                    continue;
+                }
+                let merged = wm.watermark.max(*existing.get(&wm.user_id).unwrap_or(&0));
+                ins.execute(params![chat_id, wm.user_id, merged])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_room_watermark(&self, chat_id: i64, user_id: i64, watermark: i64) -> Result<()> {
+        if chat_id <= 0 || user_id <= 0 || watermark <= 0 {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO room_watermarks (chat_id, user_id, watermark) VALUES (?1, ?2, ?3)
+             ON CONFLICT(chat_id, user_id) DO UPDATE SET watermark = MAX(room_watermarks.watermark, excluded.watermark)",
+            params![chat_id, user_id, watermark],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_room_watermarks(&self, chat_id: i64) -> Result<Vec<WatermarkInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT user_id, watermark FROM room_watermarks WHERE chat_id = ?1 ORDER BY user_id ASC",
+        )?;
+        let rows = stmt.query_map(params![chat_id], |r| {
+            Ok(WatermarkInfo {
+                user_id: r.get(0)?,
+                watermark: r.get(1)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn room_watermark_map(&self, chat_id: i64) -> HashMap<i64, i64> {
+        let mut map = HashMap::new();
+        if let Ok(list) = self.list_room_watermarks(chat_id) {
+            for w in list {
+                map.insert(w.user_id, w.watermark);
+            }
+        }
+        map
+    }
+
+    pub fn remove_room_member(&self, chat_id: i64, user_id: i64) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM room_members WHERE chat_id = ?1 AND user_id = ?2",
+            params![chat_id, user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM room_watermarks WHERE chat_id = ?1 AND user_id = ?2",
+            params![chat_id, user_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_room(&self, chat_id: i64) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM messages WHERE chat_id = ?1", params![chat_id])?;
+        tx.execute("DELETE FROM deleted_logs WHERE chat_id = ?1", params![chat_id])?;
+        tx.execute("DELETE FROM room_watermarks WHERE chat_id = ?1", params![chat_id])?;
+        tx.execute("DELETE FROM room_members WHERE chat_id = ?1", params![chat_id])?;
+        tx.execute("DELETE FROM rooms WHERE chat_id = ?1", params![chat_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn search_messages(&self, chat_id: i64, query: &str, limit: usize) -> Result<Vec<ChatMessage>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let escaped: String = trimmed
+            .chars()
+            .flat_map(|c| match c {
+                '\\' | '%' | '_' => vec!['\\', c],
+                other => vec![other],
+            })
+            .collect();
+        let pattern = format!("%{escaped}%");
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT chat_id, log_id, author_id, author_name, msg_type, text,
+                    attachment, local_media_path, send_at, unread_count, is_mine
+             FROM messages
+             WHERE chat_id = ?1
+               AND (msg_type & 16383) != 0
+               AND (msg_type & 16384) = 0
+               AND (text LIKE ?2 ESCAPE '\\' OR author_name LIKE ?2 ESCAPE '\\')
+             ORDER BY log_id DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![chat_id, pattern, limit as i64], row_to_message)?;
+        let mut out: Vec<ChatMessage> = rows.filter_map(Result::ok).collect();
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn recompute_room_unread_counts(
+        &self,
+        chat_id: i64,
+        my_user_id: i64,
+        limit: usize,
+    ) -> Result<(Vec<ChatMessage>, Vec<WatermarkInfo>)> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let (kind, member_count, last_seen_log_id): (String, i32, i64) = tx
+            .query_row(
+                "SELECT kind, member_count, last_seen_log_id FROM rooms WHERE chat_id = ?1",
+                params![chat_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .unwrap_or_else(|| ("DirectChat".to_string(), 2, 0));
+
+        let watermarks: Vec<WatermarkInfo> = {
+            let mut stmt = tx.prepare(
+                "SELECT user_id, watermark FROM room_watermarks WHERE chat_id = ?1 ORDER BY user_id ASC",
+            )?;
+            let rows = stmt.query_map(params![chat_id], |r| {
+                Ok(WatermarkInfo {
+                    user_id: r.get(0)?,
+                    watermark: r.get(1)?,
+                })
+            })?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        let mut msgs: Vec<ChatMessage> = {
+            let mut stmt = tx.prepare(
+                "SELECT chat_id, log_id, author_id, author_name, msg_type, text,
+                        attachment, local_media_path, send_at, unread_count, is_mine
+                 FROM messages
+                 WHERE chat_id = ?1
+                 ORDER BY log_id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![chat_id, limit as i64], row_to_message)?;
+            rows.filter_map(Result::ok).collect()
+        };
+        msgs.reverse();
+
+        let no_unread_room = kind == "MemoChat" || member_count <= 1 || member_count >= 100;
+        if watermarks.is_empty() && !no_unread_room {
+            tx.commit()?;
+            return Ok((msgs, watermarks));
+        }
+
+        let wm_map: HashMap<i64, i64> = watermarks
+            .iter()
+            .map(|w| (w.user_id, w.watermark))
+            .collect();
+
+        {
+            let mut upd = tx.prepare(
+                "UPDATE messages SET unread_count = ?3 WHERE chat_id = ?1 AND log_id = ?2",
+            )?;
+            for m in &mut msgs {
+                let computed = if base_msg_type(m.msg_type) == 0 || no_unread_room {
+                    0
+                } else {
+                    compute_unread_for_message(
+                        m.log_id,
+                        m.author_id,
+                        my_user_id,
+                        member_count,
+                        &kind,
+                        last_seen_log_id,
+                        &wm_map,
+                    )
+                };
+                if m.unread_count != computed {
+                    m.unread_count = computed;
+                    upd.execute(params![chat_id, m.log_id, computed])?;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok((msgs, watermarks))
     }
 
     pub fn decrease_unread_up_to(&self, chat_id: i64, watermark: i64) -> Result<()> {
@@ -562,12 +791,48 @@ impl Store {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM messages", [])?;
         tx.execute("DELETE FROM deleted_logs", [])?;
+        tx.execute("DELETE FROM room_watermarks", [])?;
         tx.execute("DELETE FROM room_members", [])?;
         tx.execute("DELETE FROM rooms", [])?;
         tx.execute("DELETE FROM friends", [])?;
         tx.commit()?;
         Ok(())
     }
+}
+
+pub fn compute_unread_for_message(
+    log_id: i64,
+    author_id: i64,
+    my_user_id: i64,
+    member_count: i32,
+    kind: &str,
+    last_seen_log_id: i64,
+    watermarks: &HashMap<i64, i64>,
+) -> i32 {
+    if kind == "MemoChat" || member_count <= 1 || member_count >= 100 || watermarks.is_empty() {
+        return 0;
+    }
+    let total = member_count.max(watermarks.len() as i32);
+    let mut readers = 0_i32;
+    for (&uid, &wm) in watermarks {
+        if wm >= log_id
+            || (author_id > 0 && uid == author_id)
+            || (my_user_id > 0 && uid == my_user_id && last_seen_log_id >= log_id)
+        {
+            readers += 1;
+        }
+    }
+    if author_id > 0 && !watermarks.contains_key(&author_id) {
+        readers += 1;
+    }
+    if my_user_id > 0
+        && my_user_id != author_id
+        && !watermarks.contains_key(&my_user_id)
+        && last_seen_log_id >= log_id
+    {
+        readers += 1;
+    }
+    (total - readers).clamp(0, (total - 1).max(0))
 }
 
 fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
@@ -581,7 +846,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         attachment: row.get(6)?,
         local_media_path: row.get(7)?,
         send_at: row.get(8)?,
-        unread_count: row.get(9)?,
+        unread_count: row.get::<_, i32>(9)?.max(0),
         is_mine: row.get::<_, i32>(10)? != 0,
     })
 }
@@ -799,6 +1064,138 @@ mod tests {
             .unwrap();
         let backfilled = reopened.get_recent_messages(501, 20).unwrap();
         assert_eq!(backfilled[0].author_name, "팀원A");
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn watermarks_compute_exact_unread_and_ignore_duplicate_decunread() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cutefish_kakao_wm_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let store = Store::open(&tmp).unwrap();
+
+        let chat_id = 777_i64;
+        let my_id = 100_i64;
+        store
+            .upsert_rooms(&[RoomSummary {
+                chat_id,
+                title: "7인방".into(),
+                kind: "MultiChat".into(),
+                member_count: 7,
+                unread_count: 0,
+                last_message: "hi".into(),
+                last_log_id: 30,
+                last_seen_log_id: 30,
+                last_send_at: 1_760_000_000,
+            }])
+            .unwrap();
+
+        store
+            .upsert_messages(&[
+                ChatMessage {
+                    chat_id,
+                    log_id: 10,
+                    author_id: 200,
+                    author_name: "유저2".into(),
+                    msg_type: 1,
+                    text: "첫 인사 안녕하세요".into(),
+                    attachment: String::new(),
+                    local_media_path: String::new(),
+                    send_at: 100,
+                    unread_count: 5,
+                    is_mine: false,
+                },
+                ChatMessage {
+                    chat_id,
+                    log_id: 20,
+                    author_id: my_id,
+                    author_name: "나".into(),
+                    msg_type: 1,
+                    text: "반가워요 100% 화이팅".into(),
+                    attachment: String::new(),
+                    local_media_path: String::new(),
+                    send_at: 200,
+                    unread_count: 6,
+                    is_mine: true,
+                },
+                ChatMessage {
+                    chat_id,
+                    log_id: 30,
+                    author_id: 300,
+                    author_name: "유저3".into(),
+                    msg_type: 1,
+                    text: "확인했습니다".into(),
+                    attachment: String::new(),
+                    local_media_path: String::new(),
+                    send_at: 300,
+                    unread_count: 6,
+                    is_mine: false,
+                },
+            ])
+            .unwrap();
+
+        // LOGINLIST preview with sentinel unread_count = -1 must preserve existing unread_count!
+        store
+            .upsert_messages(&[ChatMessage {
+                chat_id,
+                log_id: 30,
+                author_id: 300,
+                author_name: "유저3".into(),
+                msg_type: 1,
+                text: "확인했습니다".into(),
+                attachment: String::new(),
+                local_media_path: String::new(),
+                send_at: 300,
+                unread_count: -1,
+                is_mine: false,
+            }])
+            .unwrap();
+        assert_eq!(store.get_recent_messages(chat_id, 10).unwrap()[2].unread_count, 6);
+
+        // CHATONROOM watermarks: me(100)=30, u200=25, u300=30, u400=15, u500=5, u600=5, u700=0
+        store
+            .replace_room_watermarks(
+                chat_id,
+                &[
+                    WatermarkInfo { user_id: 100, watermark: 30 },
+                    WatermarkInfo { user_id: 200, watermark: 25 },
+                    WatermarkInfo { user_id: 300, watermark: 30 },
+                    WatermarkInfo { user_id: 400, watermark: 15 },
+                    WatermarkInfo { user_id: 500, watermark: 5 },
+                    WatermarkInfo { user_id: 600, watermark: 5 },
+                    WatermarkInfo { user_id: 700, watermark: 0 },
+                ],
+            )
+            .unwrap();
+
+        let (msgs, _) = store.recompute_room_unread_counts(chat_id, my_id, 50).unwrap();
+        // log 10 (author 200): read by 100(30),200(25),300(30),400(15) => 4 readers => 7-4 = 3 unread
+        assert_eq!(msgs[0].unread_count, 3);
+        // log 20 (author 100): read by 100(30),200(25),300(30) => 3 readers => 7-3 = 4 unread
+        assert_eq!(msgs[1].unread_count, 4);
+        // log 30 (author 300): read by 100(30),300(30) => 2 readers => 7-2 = 5 unread
+        assert_eq!(msgs[2].unread_count, 5);
+
+        // Repeated DECUNREAD from u200 up to watermark 25 must NOT drop log 10 or log 20 further!
+        store.upsert_room_watermark(chat_id, 200, 25).unwrap();
+        let (msgs_dup, _) = store.recompute_room_unread_counts(chat_id, my_id, 50).unwrap();
+        assert_eq!(msgs_dup[0].unread_count, 3);
+        assert_eq!(msgs_dup[1].unread_count, 4);
+
+        // u500 reads up to 30 => all 3 messages drop unread by 1
+        store.upsert_room_watermark(chat_id, 500, 30).unwrap();
+        let (msgs_after, _) = store.recompute_room_unread_counts(chat_id, my_id, 50).unwrap();
+        assert_eq!(msgs_after[0].unread_count, 2);
+        assert_eq!(msgs_after[1].unread_count, 3);
+        assert_eq!(msgs_after[2].unread_count, 4);
+
+        // Search messages escapes '%' properly
+        let found = store.search_messages(chat_id, "100%", 20).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].log_id, 20);
 
         let _ = std::fs::remove_file(&tmp);
     }

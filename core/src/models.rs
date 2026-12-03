@@ -39,6 +39,12 @@ pub struct MemberInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WatermarkInfo {
+    pub user_id: i64,
+    pub watermark: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RoomSummary {
     pub chat_id: i64,
     pub title: String,
@@ -215,6 +221,14 @@ fn extract_kakaolink_summary(attachment: &str) -> Option<String> {
             .and_then(|a| a.first())
             .and_then(|x| x.get("TD"))
             .and_then(|td| td.get("T")),
+        v.get("C")
+            .and_then(|c| c.get("TI"))
+            .and_then(|ti| ti.get("TD"))
+            .and_then(|td| td.get("T")),
+        v.get("C")
+            .and_then(|c| c.get("TI"))
+            .and_then(|ti| ti.get("TD"))
+            .and_then(|td| td.get("D")),
         v.get("C").and_then(|c| c.get("TI")).and_then(|ti| ti.get("T")),
         v.get("C").and_then(|c| c.get("TI")).and_then(|ti| ti.get("D")),
         v.get("P").and_then(|p| p.get("ME")),
